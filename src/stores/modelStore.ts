@@ -35,7 +35,7 @@ interface ModelsStore {
 
   // Actions
   initialize: () => Promise<void>;
-  loadModels: () => Promise<void>;
+  loadModels: (preserveError?: boolean) => Promise<void>;
   loadCurrentModel: () => Promise<void>;
   rescanLocalModels: () => Promise<void>;
   selectModel: (modelId: string) => Promise<boolean>;
@@ -54,6 +54,8 @@ interface ModelsStore {
   setError: (error: string | null) => void;
   setLoading: (loading: boolean) => void;
 }
+
+let modelListRevision = 0;
 
 export const useModelStore = create<ModelsStore>()(
   subscribeWithSelector((set, get) => ({
@@ -75,11 +77,16 @@ export const useModelStore = create<ModelsStore>()(
     setError: (error) => set({ error }),
     setLoading: (loading) => set({ loading }),
 
-    loadModels: async () => {
+    loadModels: async (preserveError = false) => {
+      const revision = modelListRevision;
       try {
         const result = await commands.getAvailableModels();
+        if (revision !== modelListRevision) return;
         if (result.status === "ok") {
-          set({ models: result.data, error: null });
+          set({
+            models: result.data,
+            error: preserveError ? get().error : null,
+          });
 
           // Sync downloading state from backend
           set(
@@ -109,9 +116,13 @@ export const useModelStore = create<ModelsStore>()(
           set({ error: `Failed to load models: ${result.error}` });
         }
       } catch (err) {
-        set({ error: `Failed to load models: ${err}` });
+        if (revision === modelListRevision) {
+          set({ error: `Failed to load models: ${err}` });
+        }
       } finally {
-        set({ loading: false });
+        if (revision === modelListRevision) {
+          set({ loading: false });
+        }
       }
     },
 
@@ -206,15 +217,7 @@ export const useModelStore = create<ModelsStore>()(
         set({ error: null });
         const result = await commands.cancelDownload(modelId);
         if (result.status === "ok") {
-          set(
-            produce((state) => {
-              delete state.downloadingModels[modelId];
-              delete state.downloadProgress[modelId];
-              delete state.downloadStats[modelId];
-            }),
-          );
-
-          // Reload models to sync with backend state
+          // Reconcile the list even if the backend had no active download.
           await get().loadModels();
           return true;
         } else {
@@ -321,6 +324,7 @@ export const useModelStore = create<ModelsStore>()(
 
       listen<string>("model-download-complete", (event) => {
         const modelId = event.payload;
+        modelListRevision += 1;
         set(
           produce((state) => {
             delete state.downloadingModels[modelId];
@@ -336,6 +340,7 @@ export const useModelStore = create<ModelsStore>()(
         "model-download-failed",
         (event) => {
           const { model_id: modelId, error } = event.payload;
+          modelListRevision += 1;
           set(
             produce((state) => {
               delete state.downloadingModels[modelId];
@@ -345,6 +350,7 @@ export const useModelStore = create<ModelsStore>()(
               state.error = error;
             }),
           );
+          get().loadModels(true);
           toast.error(error);
         },
       );
@@ -401,6 +407,8 @@ export const useModelStore = create<ModelsStore>()(
 
       listen<string>("model-download-cancelled", (event) => {
         const modelId = event.payload;
+        // Snapshots requested before cleanup may still report this model as busy.
+        modelListRevision += 1;
         set(
           produce((state) => {
             delete state.downloadingModels[modelId];
@@ -409,6 +417,7 @@ export const useModelStore = create<ModelsStore>()(
             delete state.downloadStats[modelId];
           }),
         );
+        get().loadModels();
       });
 
       listen<string>("model-deleted", () => {

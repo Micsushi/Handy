@@ -418,28 +418,37 @@ impl Drop for RescanGuard {
     }
 }
 
-/// RAII guard that cleans up download state (`is_downloading` flag and cancel flag)
-/// when dropped, unless explicitly disarmed. This ensures consistent cleanup on
-/// every error path without requiring manual cleanup at each `?` or `return Err`.
-struct DownloadCleanup<'a> {
-    available_models: &'a Mutex<HashMap<String, ModelInfo>>,
-    cancel_flags: &'a Arc<Mutex<HashMap<String, CancellationToken>>>,
-    model_id: String,
-    disarmed: bool,
+enum DownloadOutcome {
+    Complete,
+    Cancelled,
 }
 
-impl<'a> Drop for DownloadCleanup<'a> {
+/// Owns the per-model slot until the transfer and its local cleanup have finished.
+struct DownloadCleanup<'a> {
+    manager: &'a ModelManager,
+    model_id: &'a str,
+    outcome: Option<DownloadOutcome>,
+}
+
+impl Drop for DownloadCleanup<'_> {
     fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
         {
-            let mut models = self.available_models.lock().unwrap();
-            if let Some(model) = models.get_mut(self.model_id.as_str()) {
+            let mut models = self.manager.available_models.lock().unwrap();
+            if let Some(model) = models.get_mut(self.model_id) {
                 model.is_downloading = false;
             }
         }
-        self.cancel_flags.lock().unwrap().remove(&self.model_id);
+
+        let mut flags = self.manager.cancel_flags.lock().unwrap();
+        flags.remove(self.model_id);
+        if let Some(outcome) = &self.outcome {
+            let event = match outcome {
+                DownloadOutcome::Complete => "model-download-complete",
+                DownloadOutcome::Cancelled => "model-download-cancelled",
+            };
+            // Queue the terminal event before another attempt can claim this id.
+            let _ = self.manager.app_handle.emit(event, self.model_id);
+        }
     }
 }
 
@@ -1142,9 +1151,7 @@ impl ModelManager {
     /// The merge is additive: only new ids are inserted, so existing entries keep
     /// their values — including runtime-probed capabilities from
     /// [`Self::set_runtime_capabilities`]. It then runs [`Self::update_download_status`],
-    /// which recomputes disk-derived flags for *every* entry; a rescan racing an
-    /// in-flight download can briefly clear its `is_downloading`, but the download
-    /// continues and the event-driven UI self-corrects.
+    /// which refreshes disk-derived state without changing active downloads.
     ///
     /// The disk walk and 64 KiB header probes run against a cloned snapshot
     /// *off-lock* so readers never block on I/O; only the brief merge takes the
@@ -1308,7 +1315,6 @@ impl ModelManager {
         for model in models.values_mut() {
             if let ModelSource::HuggingFace { repo_id, revision } = &model.source {
                 model.is_downloaded = hf_cached_path(repo_id, revision, &model.filename).is_some();
-                model.is_downloading = false;
                 model.partial_size = 0;
                 continue;
             }
@@ -1332,7 +1338,6 @@ impl ModelManager {
                 }
 
                 model.is_downloaded = model_path.exists() && model_path.is_dir();
-                model.is_downloading = false;
 
                 // Get partial file size if it exists (for the .tar.gz being downloaded)
                 if partial_path.exists() {
@@ -1346,7 +1351,6 @@ impl ModelManager {
                 let partial_path = self.models_dir.join(format!("{}.partial", &model.filename));
 
                 model.is_downloaded = model_path.exists();
-                model.is_downloading = false;
 
                 // Get partial file size if it exists
                 if partial_path.exists() {
@@ -1745,39 +1749,16 @@ impl ModelManager {
         model_info: &ModelInfo,
         repo_id: String,
         revision: String,
-    ) -> Result<()> {
+        cancel_token: CancellationToken,
+    ) -> Result<DownloadOutcome> {
         let model_id = model_info.id.clone();
         let filename = model_info.filename.clone();
 
         // Already in the shared cache (possibly from another tool)? Done.
         if hf_cached_path(&repo_id, &revision, &filename).is_some() {
             self.update_download_status()?;
-            let _ = self.app_handle.emit("model-download-complete", &model_id);
-            return Ok(());
+            return Ok(DownloadOutcome::Complete);
         }
-
-        // Mark downloading; the guard resets the flag on any error path.
-        {
-            let mut models = self.available_models.lock().unwrap();
-            if let Some(model) = models.get_mut(&model_id) {
-                model.is_downloading = true;
-            }
-        }
-
-        // Register a cancellation token so `cancel_download` can abort this
-        // transfer promptly. The guard removes it on every exit path.
-        let cancel_token = CancellationToken::new();
-        {
-            let mut flags = self.cancel_flags.lock().unwrap();
-            flags.insert(model_id.clone(), cancel_token.clone());
-        }
-
-        let mut cleanup = DownloadCleanup {
-            available_models: &self.available_models,
-            cancel_flags: &self.cancel_flags,
-            model_id: model_id.clone(),
-            disarmed: false,
-        };
 
         info!(
             "Downloading HF model {} from {}@{} ({})",
@@ -1807,23 +1788,18 @@ impl ModelManager {
             Err(hf_hub::api::tokio::ApiError::Cancelled) => {
                 // User cancelled. hf-hub leaves the partially downloaded
                 // `.sync.part` in the shared cache, so a later attempt resumes
-                // instead of restarting. The guard resets is_downloading and
-                // drops the token; `cancel_download` already emitted
-                // `model-download-cancelled`.
+                // instead of restarting.
                 info!("HF download cancelled for: {}", model_id);
-                return Ok(());
+                return Ok(DownloadOutcome::Cancelled);
             }
             Err(e) => {
                 return Err(anyhow::anyhow!("Hugging Face download failed: {}", e));
             }
         }
 
-        cleanup.disarmed = true;
         self.update_download_status()?;
-        self.cancel_flags.lock().unwrap().remove(&model_id);
-        let _ = self.app_handle.emit("model-download-complete", &model_id);
         info!("HF model {} downloaded", model_id);
-        Ok(())
+        Ok(DownloadOutcome::Complete)
     }
 
     pub async fn download_model(&self, model_id: &str) -> Result<()> {
@@ -1835,17 +1811,56 @@ impl ModelManager {
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        let (url, expected_sha256) = match &model_info.source {
-            ModelSource::Url { url, sha256 } => (url.clone(), sha256.clone()),
-            ModelSource::HuggingFace { repo_id, revision } => {
-                return self
-                    .download_hf_model(&model_info, repo_id.clone(), revision.clone())
-                    .await;
-            }
-            ModelSource::Local => {
-                return Err(anyhow::anyhow!("No download source for model"));
-            }
+        if matches!(&model_info.source, ModelSource::Local) {
+            return Err(anyhow::anyhow!("No download source for model"));
+        }
+
+        let cancel_token = {
+            let mut flags = self.cancel_flags.lock().unwrap();
+            let std::collections::hash_map::Entry::Vacant(slot) = flags.entry(model_id.to_string())
+            else {
+                // The owner will report progress and the terminal result.
+                return Ok(());
+            };
+            let token = CancellationToken::new();
+            slot.insert(token.clone());
+            token
         };
+        let mut cleanup = DownloadCleanup {
+            manager: self,
+            model_id,
+            outcome: None,
+        };
+        if let Some(model) = self.available_models.lock().unwrap().get_mut(model_id) {
+            model.is_downloading = true;
+        }
+
+        let outcome = match &model_info.source {
+            ModelSource::Url { url, sha256 } => {
+                self.download_url_model(&model_info, url, sha256.as_deref(), cancel_token)
+                    .await?
+            }
+            ModelSource::HuggingFace { repo_id, revision } => {
+                self.download_hf_model(&model_info, repo_id.clone(), revision.clone(), cancel_token)
+                    .await?
+            }
+            ModelSource::Local => unreachable!(),
+        };
+        if matches!(outcome, DownloadOutcome::Cancelled) {
+            self.update_download_status()?;
+        }
+        cleanup.outcome = Some(outcome);
+        Ok(())
+    }
+
+    async fn download_url_model(
+        &self,
+        model_info: &ModelInfo,
+        url: &str,
+        expected_sha256: Option<&str>,
+        cancel_token: CancellationToken,
+    ) -> Result<DownloadOutcome> {
+        let model_id = model_info.id.as_str();
         let model_path = self.models_dir.join(&model_info.filename);
         let partial_path = self
             .models_dir
@@ -1858,7 +1873,7 @@ impl ModelManager {
                 let _ = fs::remove_file(&partial_path);
             }
             self.update_download_status()?;
-            return Ok(());
+            return Ok(DownloadOutcome::Complete);
         }
 
         // Check if we have a partial download to resume
@@ -1871,56 +1886,40 @@ impl ModelManager {
             0
         };
 
-        // Mark as downloading
-        {
-            let mut models = self.available_models.lock().unwrap();
-            if let Some(model) = models.get_mut(model_id) {
-                model.is_downloading = true;
-            }
-        }
-
-        // Create cancellation token for this download
-        let cancel_token = CancellationToken::new();
-        {
-            let mut flags = self.cancel_flags.lock().unwrap();
-            flags.insert(model_id.to_string(), cancel_token.clone());
-        }
-
-        // Guard ensures is_downloading and cancel_flags are cleaned up on every
-        // error path. Disarmed only on success (which sets is_downloaded = true).
-        let mut cleanup = DownloadCleanup {
-            available_models: &self.available_models,
-            cancel_flags: &self.cancel_flags,
-            model_id: model_id.to_string(),
-            disarmed: false,
-        };
-
         // Create HTTP client with range request for resuming
         let client = reqwest::Client::new();
-        let mut request = client.get(&url);
+        let mut request = client.get(url);
 
         if resume_from > 0 {
             request = request.header("Range", format!("bytes={}-", resume_from));
         }
 
-        let mut response = request.send().await?;
+        let Some(response) = cancel_token.run_until_cancelled(request.send()).await else {
+            return Ok(DownloadOutcome::Cancelled);
+        };
+        let mut response = response?;
 
         // If we tried to resume but server returned 200 (not 206 Partial Content),
-        // the server doesn't support range requests. Delete partial file and restart
-        // fresh to avoid file corruption (appending full file to partial).
+        // the server doesn't support range requests. Restart at zero, keeping the
+        // partial file until the replacement response is ready to write.
         if resume_from > 0 && response.status() == reqwest::StatusCode::OK {
             warn!(
                 "Server doesn't support range requests for model {}, restarting download",
                 model_id
             );
             drop(response);
-            let _ = fs::remove_file(&partial_path);
 
             // Reset resume_from since we're starting fresh
             resume_from = 0;
 
             // Restart download without range header
-            response = client.get(&url).send().await?;
+            let Some(restarted) = cancel_token
+                .run_until_cancelled(client.get(url).send())
+                .await
+            else {
+                return Ok(DownloadOutcome::Cancelled);
+            };
+            response = restarted?;
         }
 
         // Check for success or partial content status
@@ -1933,12 +1932,10 @@ impl ModelManager {
             ));
         }
 
-        let total_size = if resume_from > 0 {
-            // For resumed downloads, add the resume point to content length
-            resume_from + response.content_length().unwrap_or(0)
-        } else {
-            response.content_length().unwrap_or(0)
-        };
+        let total_size = response
+            .content_length()
+            .map(|length| resume_from + length)
+            .unwrap_or(0);
 
         let mut downloaded = resume_from;
         let mut stream = response.bytes_stream();
@@ -1972,16 +1969,19 @@ impl ModelManager {
         let mut last_emit = Instant::now();
         let throttle_duration = Duration::from_millis(100);
 
-        // Download with progress
-        while let Some(chunk) = stream.next().await {
-            // Check if download was cancelled
+        // Keep the partial file when cancellation interrupts a pending read.
+        loop {
+            let next = cancel_token.run_until_cancelled(stream.next()).await;
             if cancel_token.is_cancelled() {
-                drop(file);
+                if total_size > 0 && downloaded == total_size {
+                    break;
+                }
                 info!("Download cancelled for: {}", model_id);
-                // Keep partial file for resume functionality.
-                // Guard handles is_downloading + cancel_flags cleanup on drop.
-                return Ok(());
+                return Ok(DownloadOutcome::Cancelled);
             }
+            let Some(Some(chunk)) = next else {
+                break;
+            };
 
             let chunk = chunk?;
 
@@ -2045,7 +2045,7 @@ impl ModelManager {
         let _ = self.app_handle.emit("model-verification-started", model_id);
         info!("Verifying SHA256 for model {}...", model_id);
         let verify_path = partial_path.clone();
-        let verify_expected = expected_sha256.clone();
+        let verify_expected = expected_sha256.map(str::to_owned);
         let verify_model_id = model_id.to_string();
         let verify_result = tokio::task::spawn_blocking(move || {
             Self::verify_sha256(&verify_path, verify_expected.as_deref(), &verify_model_id)
@@ -2150,28 +2150,20 @@ impl ModelManager {
             fs::rename(&partial_path, &model_path)?;
         }
 
-        // Disarm the guard — success path does its own cleanup because it
-        // additionally sets is_downloaded = true.
-        cleanup.disarmed = true;
         {
             let mut models = self.available_models.lock().unwrap();
             if let Some(model) = models.get_mut(model_id) {
-                model.is_downloading = false;
                 model.is_downloaded = true;
                 model.partial_size = 0;
             }
         }
-        self.cancel_flags.lock().unwrap().remove(model_id);
-
-        // Emit completion event
-        let _ = self.app_handle.emit("model-download-complete", model_id);
 
         info!(
             "Successfully downloaded model {} to {:?}",
             model_id, model_path
         );
 
-        Ok(())
+        Ok(DownloadOutcome::Complete)
     }
 
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
@@ -2324,34 +2316,14 @@ impl ModelManager {
     pub fn cancel_download(&self, model_id: &str) -> Result<()> {
         debug!("ModelManager: cancel_download called for: {}", model_id);
 
-        // Trigger the cancellation token to stop the download. The HF path
-        // aborts its in-flight chunk tasks and unwinds promptly; the URL path
-        // observes it on the next chunk of its stream loop.
-        {
-            let flags = self.cancel_flags.lock().unwrap();
-            if let Some(token) = flags.get(model_id) {
-                token.cancel();
-                info!("Cancellation token triggered for: {}", model_id);
-            } else {
-                warn!("No active download found for: {}", model_id);
-            }
+        // The active attempt owns its slot until its transport has unwound.
+        let flags = self.cancel_flags.lock().unwrap();
+        if let Some(token) = flags.get(model_id) {
+            token.cancel();
+            info!("Cancellation token triggered for: {}", model_id);
+        } else {
+            warn!("No active download found for: {}", model_id);
         }
-
-        // Update state immediately for UI responsiveness
-        {
-            let mut models = self.available_models.lock().unwrap();
-            if let Some(model) = models.get_mut(model_id) {
-                model.is_downloading = false;
-            }
-        }
-
-        // Update download status to reflect current state
-        self.update_download_status()?;
-
-        // Emit cancellation event so all UI components can clear their state
-        let _ = self.app_handle.emit("model-download-cancelled", model_id);
-
-        info!("Download cancellation initiated for: {}", model_id);
         Ok(())
     }
 }
