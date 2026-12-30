@@ -1899,27 +1899,35 @@ impl ModelManager {
         };
         let mut response = response?;
 
-        // If we tried to resume but server returned 200 (not 206 Partial Content),
-        // the server doesn't support range requests. Restart at zero, keeping the
-        // partial file until the replacement response is ready to write.
-        if resume_from > 0 && response.status() == reqwest::StatusCode::OK {
-            warn!(
-                "Server doesn't support range requests for model {}, restarting download",
-                model_id
-            );
-            drop(response);
-
-            // Reset resume_from since we're starting fresh
-            resume_from = 0;
-
-            // Restart download without range header
-            let Some(restarted) = cancel_token
-                .run_until_cancelled(client.get(url).send())
-                .await
-            else {
-                return Ok(DownloadOutcome::Cancelled);
-            };
-            response = restarted?;
+        if resume_from > 0 {
+            match response.status() {
+                reqwest::StatusCode::OK => {
+                    // The server ignored Range, so this response already contains the full body.
+                    resume_from = 0;
+                }
+                reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
+                    warn!(
+                        "Resume offset rejected for model {}, restarting download",
+                        model_id
+                    );
+                    drop(response);
+                    resume_from = 0;
+                    // Keep the partial until a successful replacement is ready to write.
+                    let Some(restarted) = cancel_token
+                        .run_until_cancelled(client.get(url).send())
+                        .await
+                    else {
+                        return Ok(DownloadOutcome::Cancelled);
+                    };
+                    response = restarted?;
+                    anyhow::ensure!(
+                        response.status() == reqwest::StatusCode::OK,
+                        "Failed to restart model download: HTTP {}",
+                        response.status()
+                    );
+                }
+                _ => {}
+            }
         }
 
         // Check for success or partial content status
@@ -1939,6 +1947,10 @@ impl ModelManager {
 
         let mut downloaded = resume_from;
         let mut stream = response.bytes_stream();
+
+        if cancel_token.is_cancelled() {
+            return Ok(DownloadOutcome::Cancelled);
+        }
 
         // Open file for appending if resuming, or create new if starting fresh
         let mut file = if resume_from > 0 {
