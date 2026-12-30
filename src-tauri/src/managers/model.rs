@@ -332,6 +332,7 @@ struct HfDownloadProgress {
 }
 
 struct HfProgressState {
+    initialized: bool,
     total: u64,
     downloaded: u64,
     last_emit: Instant,
@@ -343,6 +344,7 @@ impl HfDownloadProgress {
             app_handle,
             model_id,
             state: Arc::new(Mutex::new(HfProgressState {
+                initialized: false,
                 total: 0,
                 downloaded: 0,
                 last_emit: Instant::now(),
@@ -372,6 +374,7 @@ impl Progress for HfDownloadProgress {
     async fn init(&mut self, size: usize, _filename: &str) {
         {
             let mut st = self.state.lock().unwrap();
+            st.initialized = true;
             st.total = size as u64;
             st.downloaded = 0;
             st.last_emit = Instant::now();
@@ -1780,10 +1783,25 @@ impl ModelManager {
             .map_err(|e| anyhow::anyhow!("Failed to init Hugging Face API: {}", e))?;
         let repo = api.repo(Repo::with_revision(repo_id, RepoType::Model, revision));
         let progress = HfDownloadProgress::new(self.app_handle.clone(), model_id.clone());
-        match repo
-            .download_with_progress_cancellable(&filename, progress, cancel_token)
-            .await
-        {
+        let state = progress.state.clone();
+        let download =
+            repo.download_with_progress_cancellable(&filename, progress, cancel_token.clone());
+        tokio::pin!(download);
+        let result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                // hf-hub calls init after obtaining the cache lock and before
+                // spawning chunks. After that point it must finish its own cleanup.
+                let initialized = state.lock().unwrap().initialized;
+                if initialized {
+                    download.await
+                } else {
+                    Err(hf_hub::api::tokio::ApiError::Cancelled)
+                }
+            }
+            result = &mut download => result,
+        };
+        match result {
             Ok(_) => {}
             Err(hf_hub::api::tokio::ApiError::Cancelled) => {
                 // User cancelled. hf-hub leaves the partially downloaded
@@ -1851,6 +1869,32 @@ impl ModelManager {
         }
         cleanup.outcome = Some(outcome);
         Ok(())
+    }
+
+    fn resume_total_size(response: &reqwest::Response, resume_from: u64) -> Option<u64> {
+        let mut headers = response
+            .headers()
+            .get_all(reqwest::header::CONTENT_RANGE)
+            .iter();
+        let range = headers.next()?.to_str().ok()?;
+        let (unit, range) = range.split_once(' ')?;
+        if !unit.eq_ignore_ascii_case("bytes") || headers.next().is_some() {
+            return None;
+        }
+        let (bounds, total) = range.split_once('/')?;
+        let (start, end) = bounds.split_once('-')?;
+        if ![start, end, total]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        let (start, end, total): (u64, u64, u64) =
+            (start.parse().ok()?, end.parse().ok()?, total.parse().ok()?);
+        if start != resume_from || start > end || end.checked_add(1) != Some(total) {
+            return None;
+        }
+        Some(total)
     }
 
     async fn download_url_model(
@@ -1930,20 +1974,20 @@ impl ModelManager {
             }
         }
 
-        // Check for success or partial content status
-        if !response.status().is_success()
-            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-        {
-            return Err(anyhow::anyhow!(
-                "Failed to download model: HTTP {}",
-                response.status()
-            ));
-        }
-
-        let total_size = response
-            .content_length()
-            .map(|length| resume_from + length)
-            .unwrap_or(0);
+        let content_length = response.content_length();
+        let total_size = match response.status() {
+            reqwest::StatusCode::OK => content_length.unwrap_or(0),
+            reqwest::StatusCode::PARTIAL_CONTENT if resume_from > 0 => {
+                let total = Self::resume_total_size(&response, resume_from)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid Content-Range for model download"))?;
+                anyhow::ensure!(
+                    content_length.is_none_or(|length| length == total - resume_from),
+                    "Content-Length does not match Content-Range for model download"
+                );
+                total
+            }
+            status => return Err(anyhow::anyhow!("Failed to download model: HTTP {}", status)),
+        };
 
         let mut downloaded = resume_from;
         let mut stream = response.bytes_stream();
@@ -1985,7 +2029,7 @@ impl ModelManager {
         loop {
             let next = cancel_token.run_until_cancelled(stream.next()).await;
             if cancel_token.is_cancelled() {
-                if total_size > 0 && downloaded == total_size {
+                if content_length.is_some() && total_size > 0 && downloaded == total_size {
                     break;
                 }
                 info!("Download cancelled for: {}", model_id);
@@ -1996,6 +2040,12 @@ impl ModelManager {
             };
 
             let chunk = chunk?;
+            if resume_from > 0 {
+                anyhow::ensure!(
+                    chunk.len() as u64 <= total_size - downloaded,
+                    "Download body exceeds Content-Range for model download"
+                );
+            }
 
             file.write_all(&chunk)?;
             downloaded += chunk.len() as u64;
@@ -2041,8 +2091,10 @@ impl ModelManager {
         if total_size > 0 {
             let actual_size = partial_path.metadata()?.len();
             if actual_size != total_size {
-                // Download is incomplete/corrupted - delete partial and return error
-                let _ = fs::remove_file(&partial_path);
+                // A short range body can still have added a valid resumable prefix.
+                if resume_from == 0 {
+                    let _ = fs::remove_file(&partial_path);
+                }
                 return Err(anyhow::anyhow!(
                     "Download incomplete: expected {} bytes, got {} bytes",
                     total_size,
