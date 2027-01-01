@@ -105,6 +105,72 @@ fn create_client(provider: &PostProcessProvider, api_key: &str) -> Result<reqwes
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
 
+#[derive(Debug)]
+pub enum ChatCompletionError {
+    UnsupportedResponseFormat(String),
+    RequestFailed(String),
+}
+
+impl From<String> for ChatCompletionError {
+    fn from(message: String) -> Self {
+        Self::RequestFailed(message)
+    }
+}
+
+impl std::fmt::Display for ChatCompletionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedResponseFormat(message) | Self::RequestFailed(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+fn explicitly_rejects_response_format(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 422) {
+        return false;
+    }
+
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &body["error"];
+    let parameter = error["param"].as_str();
+    let format_parameter = matches!(
+        parameter,
+        Some("response_format" | "response_format.type" | "response_format.json_schema")
+    );
+    if !error["param"].is_null() && !format_parameter {
+        return false;
+    }
+    match error["code"].as_str() {
+        Some("unsupported_response_format") => return true,
+        Some("unsupported_parameter" | "unsupported_value" | "unknown_parameter")
+            if format_parameter =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+
+    // Some OpenAI-compatible servers provide an explicit rejection without a code.
+    let Some(message) = error["message"].as_str() else {
+        return false;
+    };
+    let message = message.replace(['\'', '"', '`'], "").to_ascii_lowercase();
+    [
+        "invalid parameter: response_format of type json_schema is not supported",
+        "response_format of type json_schema is not supported",
+        "response_format json_schema is not supported",
+        "response_format is not supported",
+        "json_schema response format is not supported",
+        "this model does not support response_format",
+    ]
+    .iter()
+    .any(|prefix| message.trim_start().starts_with(prefix))
+}
+
 /// Send a chat completion request to an OpenAI-compatible API
 /// Returns Ok(Some(content)) on success, Ok(None) if response has no content,
 /// or Err on actual errors (HTTP, parsing, etc.)
@@ -115,7 +181,7 @@ pub async fn send_chat_completion(
     prompt: String,
     reasoning_effort: Option<String>,
     reasoning: Option<ReasoningConfig>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ChatCompletionError> {
     send_chat_completion_with_schema(
         provider,
         api_key,
@@ -144,7 +210,7 @@ pub async fn send_chat_completion_with_schema(
     json_schema: Option<Value>,
     reasoning_effort: Option<String>,
     reasoning: Option<ReasoningConfig>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ChatCompletionError> {
     let base_url = provider.base_url.trim_end_matches('/');
     let url = format!("{}/chat/completions", base_url);
 
@@ -200,10 +266,16 @@ pub async fn send_chat_completion_with_schema(
             .text()
             .await
             .unwrap_or_else(|_| "Failed to read error response".to_string());
-        return Err(format!(
-            "API request failed with status {}: {}",
-            status, error_text
-        ));
+        let message = format!("API request failed with status {}: {}", status, error_text);
+        return Err(
+            if request_body.response_format.is_some()
+                && explicitly_rejects_response_format(status.as_u16(), &error_text)
+            {
+                ChatCompletionError::UnsupportedResponseFormat(message)
+            } else {
+                ChatCompletionError::RequestFailed(message)
+            },
+        );
     }
 
     let completion: ChatCompletionResponse = response

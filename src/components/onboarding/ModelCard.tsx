@@ -92,6 +92,7 @@ const ModelCard: React.FC<ModelCardProps> = ({
   showRecommended = true,
 }) => {
   const { t } = useTranslation();
+  const spacePressed = React.useRef(false);
   const debugMode = useSettingsStore(
     (state) => state.settings?.debug_mode ?? false,
   );
@@ -148,14 +149,34 @@ const ModelCard: React.FC<ModelCardProps> = ({
     <div
       onClick={handleClick}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && isClickable) handleClick();
+        if (!isClickable || e.target !== e.currentTarget) return;
+        if (e.key === " ") {
+          e.preventDefault();
+          if (!e.repeat) spacePressed.current = !disabled;
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          if (!e.repeat) handleClick();
+        }
+      }}
+      onKeyUp={(e) => {
+        if (e.key !== " " || e.target !== e.currentTarget) return;
+        if (!spacePressed.current) return;
+        spacePressed.current = false;
+        e.preventDefault();
+        handleClick();
+      }}
+      onBlur={() => {
+        spacePressed.current = false;
       }}
       role={isClickable ? "button" : undefined}
+      aria-disabled={isClickable && disabled ? true : undefined}
       tabIndex={isClickable ? 0 : undefined}
       className={[
         baseClasses,
         getVariantClasses(),
         getInteractiveClasses(),
+        isClickable &&
+          "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-logo-stroke",
         className,
       ]
         .filter(Boolean)

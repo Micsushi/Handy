@@ -304,12 +304,18 @@ async fn post_process_transcription(settings: &AppSettings, transcription: &str)
                 error!("LLM API response has no content");
                 return None;
             }
-            Err(e) => {
+            Err(crate::llm_client::ChatCompletionError::UnsupportedResponseFormat(message)) => {
                 warn!(
-                    "Structured output failed for provider '{}': {}. Falling back to legacy mode.",
+                    "Provider '{}' rejected structured output: {}. Falling back to legacy mode.",
+                    provider.id, message
+                );
+            }
+            Err(e) => {
+                error!(
+                    "Structured output failed for provider '{}': {}. Falling back to original transcription.",
                     provider.id, e
                 );
-                // Fall through to legacy mode below
+                return None;
             }
         }
     }
